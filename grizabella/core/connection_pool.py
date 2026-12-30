@@ -66,6 +66,7 @@ class ConnectionPoolManager:
             'kuzu': Queue(maxsize=max_connections_per_type)
         }
         self._lock = threading.RLock()
+        self._wake = threading.Event()  # ends the cleanup thread's sleep at shutdown
         self._connection_count = defaultdict(int)
         self._max_idle_time = max_idle_time
         self._connection_timeout = connection_timeout
@@ -105,9 +106,8 @@ class ConnectionPoolManager:
         pool = self._pools[adapter_type]
         
         try:
-            # Try to get existing connection from pool
-            pooled_conn = pool.get(timeout=self._connection_timeout)
-            
+            pooled_conn = await self._take(adapter_type)
+
             # Validate connection is still alive
             if self._is_connection_alive(pooled_conn.connection, adapter_type):
                 pooled_conn.mark_used()
@@ -119,14 +119,8 @@ class ConnectionPoolManager:
                 await self._close_connection(pooled_conn.connection, adapter_type)
                 
         except Empty:
-            # No available connections, create new one if under limit
-            with self._lock:
-                if self._connection_count[adapter_type] < pool.maxsize:
-                    self._connection_count[adapter_type] += 1
-                else:
-                    # If we've reached the limit, create a new connection that won't be pooled
-                    # This allows the system to continue working even when the pool is full
-                    logger.warning(f"Connection pool limit reached for {adapter_type}, creating unpooled connection")
+            # _take counted the new connection, or gave up waiting at the limit.
+            pass
         
         # Create new connection
         connection = await self._create_connection(adapter_type, **kwargs)
@@ -140,6 +134,25 @@ class ConnectionPoolManager:
         logger.info(f"Created new {adapter_type} connection (total: {self._connection_count[adapter_type]})")
         return pooled_conn
         
+    async def _take(self, adapter_type: str) -> PooledConnection:
+        """An idle connection. Raises Empty when a new one is to be created: at once below the
+        limit, and after the connection timeout when every connection stays in use.
+        """
+        pool = self._pools[adapter_type]
+        deadline = time.monotonic() + self._connection_timeout
+        while True:
+            try:
+                return pool.get_nowait()
+            except Empty:
+                with self._lock:
+                    if self._connection_count[adapter_type] < pool.maxsize:
+                        self._connection_count[adapter_type] += 1
+                        raise
+                if time.monotonic() >= deadline:
+                    logger.warning(f"Connection pool limit reached for {adapter_type}, creating unpooled connection")
+                    raise
+            await asyncio.sleep(0.05)
+
     async def return_connection(self, adapter_type: str, pooled_conn: PooledConnection):
         """Return a connection to the pool.
         
@@ -215,7 +228,7 @@ class ConnectionPoolManager:
             if adapter_type == 'sqlite':
                 return hasattr(connection, 'conn') and connection.conn is not None
             elif adapter_type == 'lancedb':
-                return hasattr(connection, '_db') and connection._db is not None
+                return getattr(connection, 'db', None) is not None
             elif adapter_type == 'kuzu':
                 return hasattr(connection, 'conn') and connection.conn is not None
             return False
@@ -274,11 +287,12 @@ class ConnectionPoolManager:
                 logger.error(f"Error in cleanup thread: {e}")
                 
             # Sleep for 1 minute before next cleanup
-            time.sleep(60)
+            self._wake.wait(60)
             
     async def cleanup_all(self):
         """Clean up all connections in the pool."""
         self._shutdown = True
+        self._wake.set()
         
         if self._cleanup_thread and self._cleanup_thread.is_alive():
             self._cleanup_thread.join(timeout=5)
@@ -327,6 +341,7 @@ class ConnectionPoolManager:
             # Force cleanup even if there's an error
             try:
                 self._shutdown = True
+                self._wake.set()
                 if self._cleanup_thread and self._cleanup_thread.is_alive():
                     self._cleanup_thread.join(timeout=1)
                 with self._lock:
@@ -374,6 +389,7 @@ class ConnectionPoolManager:
         try:
             # Set shutdown flag to prevent any further operations
             self._shutdown = True
+            self._wake.set()
             
             # Stop the cleanup thread if it's running
             if hasattr(self, '_cleanup_thread') and self._cleanup_thread and self._cleanup_thread.is_alive():

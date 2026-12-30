@@ -83,6 +83,12 @@ a few milliseconds. `GRIZABELLA_LANCEDB_COMPACT_AFTER_WRITES`,
 `GRIZABELLA_LANCEDB_MAINTENANCE_IDLE_S`, `GRIZABELLA_LANCEDB_CLEANUP_OLDER_THAN_S`
 and `GRIZABELLA_LANCEDB_INDEX_MIN_ROWS` change those numbers.
 
+The database also repairs itself. A vector table left unreadable by a crash is rolled back
+on connect to its newest version that reads (the torn files are kept in
+`_torn-<time>/` inside the table's folder). A background thread then writes the
+nodes and edges the graph lacks from SQLite and embeds every object without a
+current vector.
+
 `grizabella-maintain` works on a database no engine has open:
 
 ```bash

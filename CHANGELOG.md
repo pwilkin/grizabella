@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.8.2
+
+The vector store and the graph repair themselves after a crash.
+
+- **A vector table that no longer opens is rolled back on connect** to its
+  newest version that reads. A crash or power cut can leave the last files
+  Lance wrote empty or cut short, and one such file made the whole table
+  unreadable: every search failed until someone repaired it by hand. The torn
+  files are moved into `_torn-<time>/` inside the table's folder; a table with
+  no readable version is moved to `<table>.torn-<time>` and built again. A
+  table that fails for any other reason is left as it is.
+- **A torn vector index is dropped**; searches scan the table until
+  maintenance builds a new one.
+- **Missing vectors are filled in.** After connecting, a background thread
+  embeds every object that has text and no vector, and every object written
+  since the version a table was rolled back to. An object saved while the
+  embedding model failed used to stay without a vector. The thread rests as
+  long as each text took, stops when the database closes, and carries on at the
+  next start. `GRIZABELLA_LANCEDB_MAINTENANCE_INTERVAL_S=0` turns it off with
+  the background compaction.
+- **The graph is brought back in step with SQLite** by the same thread, before
+  the vectors: it writes the nodes and edges the graph lacks and drops those
+  SQLite no longer has. A graph write is allowed to fail, and a write-ahead log
+  that cannot be replayed is moved aside, with everything since the last
+  checkpoint in it; without bulk imports or clean closes that can be weeks. One
+  knowledge base lacked 6,578 of 19,951 nodes and 1,916 of 5,256 edges. After
+  such a loss, objects written since the checkpoint are written again too, so
+  updates come back as well. For a log lost under an earlier version, run
+  `grizabella-maintain rebuild-graph` once: nodes that exist but are out of date
+  cannot be told apart.
+- Graph writes from several threads queue instead of failing with "Only one
+  write transaction at a time".
+- An embedding model loads once, and never while another thread embeds.
+- `ConnectionPoolManager.get_connection` creates a connection at once while the
+  pool is below its limit. It waited the whole timeout (30 s) first. LanceDB
+  connections are reused instead of being taken for dead.
+- The per-write `PINPOINT` lines are logged at debug level, not as warnings.
+- The tests start the MCP server with the Python they run on, not with
+  `poetry` or whichever `python` is on the path.
+
 ## 0.8.1
 
 The vector store is maintained instead of growing one fragment per write.

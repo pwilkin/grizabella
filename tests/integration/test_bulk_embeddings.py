@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from decimal import Decimal
 
+import torch
+
 from grizabella.api.client import Grizabella
 from grizabella.core.models import ObjectTypeDefinition, PropertyDataType, EmbeddingDefinition, ObjectInstance
 
@@ -17,7 +19,7 @@ class TestBulkEmbeddings(unittest.TestCase):
         self.db_path = (Path.cwd() / "bulk_test_db").resolve()
         if self.db_path.exists():
             shutil.rmtree(self.db_path)
-        self.gb = Grizabella(db_name_or_path=self.db_path, create_if_not_exists=True, use_gpu=True)
+        self.gb = Grizabella(db_name_or_path=self.db_path, create_if_not_exists=True, use_gpu=torch.cuda.is_available())
         self.gb.connect()
 
         # Define schema
@@ -90,6 +92,7 @@ class TestBulkEmbeddings(unittest.TestCase):
         for i, (obj, score) in enumerate(results):
             print(f"  {i+1}. ID: {obj.id}, Score: {score}")
 
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
     def test_gpu_initialization(self):
         # This test ensures that when use_gpu=True, the adapter is initialized correctly.
         # We can check the internal adapter's use_gpu flag.

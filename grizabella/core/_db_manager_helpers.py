@@ -1,7 +1,8 @@
 """Internal helper classes for GrizabellaDBManager."""
 
 import logging
-import threading  # For logging thread ID
+import threading
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
@@ -13,6 +14,7 @@ from .exceptions import (
     InstanceError,
     SchemaError,
 )
+from .graph_sync import sync_graph
 from .models import (
     EmbeddingDefinition,
     EmbeddingInstance,
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
     from grizabella.db_layers.kuzu.kuzu_adapter import KuzuAdapter
     from grizabella.db_layers.lancedb.lancedb_adapter import LanceDBAdapter
     from grizabella.db_layers.sqlite.sqlite_adapter import SQLiteAdapter
+
+# The background refill gives up after this many failures in a row: the model is missing, or a store is down.
+MAX_REFILL_FAILURES = 5
 
 
 class _ConnectionHelper:  # pylint: disable=R0902
@@ -479,7 +484,8 @@ class _SchemaManager:
                     )
                     try:
                         # Use compute_source_embeddings for TransformersEmbeddingFunction
-                        dummy_embeddings = embedding_model_obj.compute_source_embeddings(["test"])
+                        with self._conn_helper.lancedb_adapter.embedding_lock:
+                            dummy_embeddings = embedding_model_obj.compute_source_embeddings(["test"])
                         if isinstance(dummy_embeddings, list) and len(dummy_embeddings) > 0:
                             first_embedding = dummy_embeddings[0]
                             if hasattr(first_embedding, "shape") and len(first_embedding.shape) > 0: # numpy array
@@ -798,6 +804,8 @@ class _InstanceManager:
         self._logger = manager_logger
         self._bulk_mode = False
         self._pending_bulk_instances: list[ObjectInstance] = []
+        self._stop_repair = threading.Event()
+        self._repair_thread: Optional[threading.Thread] = None
 
     def add_object_instance(self, instance: ObjectInstance) -> None:
         """Adds an object instance to the SQLite database."""
@@ -937,41 +945,8 @@ class _InstanceManager:
                     )
                     continue
                 
-                # Generate embedding using the model
-                embedding_model = self._conn_helper.lancedb_adapter.get_embedding_model(
-                    embedding_def.embedding_model
-                )
-                
-                # Generate embeddings - handle both compute_source_embeddings and compute_query_embeddings
-                if hasattr(embedding_model, 'compute_source_embeddings'):
-                    embeddings = embedding_model.compute_source_embeddings([source_text])
-                elif hasattr(embedding_model, 'compute_query_embeddings'):
-                    embeddings = embedding_model.compute_query_embeddings([source_text])
-                else:
-                    raise EmbeddingError(
-                        f"Embedding model '{embedding_def.embedding_model}' does not have "
-                        "compute_source_embeddings or compute_query_embeddings method"
-                    )
-                
-                if not embeddings or len(embeddings) == 0:
-                    raise EmbeddingError(
-                        f"Embedding generation returned empty result for instance '{instance.id}' "
-                        f"with embedding definition '{embedding_def.name}'"
-                    )
-                
-                # Get the first embedding vector
-                embedding_vector = embeddings[0]
-                
-                # Convert numpy arrays to lists if needed
-                if hasattr(embedding_vector, 'tolist'):
-                    embedding_vector = embedding_vector.tolist()
-                elif hasattr(embedding_vector, 'tolist'):  # Some numpy types
-                    embedding_vector = embedding_vector.tolist()
-                elif not isinstance(embedding_vector, list):
-                    raise EmbeddingError(
-                        f"Unexpected embedding vector type: {type(embedding_vector)}"
-                    )
-                
+                embedding_vector = self._embed_source_text(embedding_def, source_text, instance.id)
+
                 # Create EmbeddingInstance and save to LanceDB
                 from .models import EmbeddingInstance
                 embedding_instance = EmbeddingInstance(
@@ -1008,6 +983,131 @@ class _InstanceManager:
                     )
                 # Continue with other embeddings even if one fails
                 continue
+
+    def _embed_source_text(self, embedding_def: EmbeddingDefinition, source_text: str, instance_id: Any) -> list[float]:
+        """The vector of one text under an EmbeddingDefinition."""
+        lancedb_adapter = self._conn_helper.lancedb_adapter
+        embedding_model = lancedb_adapter.get_embedding_model(embedding_def.embedding_model)
+        compute = getattr(embedding_model, 'compute_source_embeddings', None) or \
+            getattr(embedding_model, 'compute_query_embeddings', None)
+        if not compute:
+            msg = (
+                f"Embedding model '{embedding_def.embedding_model}' does not have "
+                "compute_source_embeddings or compute_query_embeddings method"
+            )
+            raise EmbeddingError(msg)
+        with lancedb_adapter.embedding_lock:
+            embeddings = compute([source_text])
+        if embeddings is None or len(embeddings) == 0:
+            msg = (
+                f"Embedding generation returned empty result for instance '{instance_id}' "
+                f"with embedding definition '{embedding_def.name}'"
+            )
+            raise EmbeddingError(msg)
+        vector = embeddings[0]
+        if hasattr(vector, 'tolist'):
+            return vector.tolist()
+        if not isinstance(vector, list):
+            msg = f"Unexpected embedding vector type: {type(vector)}"
+            raise EmbeddingError(msg)
+        return vector
+
+    # --- What a crash or a failed write left out of the graph and vector tiers ---
+
+    def start_background_repair(self) -> None:
+        """Recreates vector tables that are gone, then, in the background, brings the graph in
+        step with SQLite and embeds every object that has text but no current vector.
+        """
+        adapter = self._conn_helper.lancedb_adapter
+        definitions = self._schema_manager.list_embedding_definitions()
+        if adapter.maintenance_interval_s <= 0:
+            return
+        existing = set(adapter.list_embedding_tables()) if definitions else set()
+        for ed in definitions:
+            if adapter._sanitize_table_name(ed.name) not in existing:
+                try:
+                    adapter.create_embedding_table(ed)
+                except (DatabaseError, SchemaError) as e:
+                    self._logger.error("Could not recreate the vector table of '%s': %s", ed.name, e)
+        self._stop_repair.clear()
+        self._repair_thread = threading.Thread(
+            target=self._repair_loop, args=(definitions,), name="grizabella-repair", daemon=True,
+        )
+        self._repair_thread.start()
+
+    def stop_background_repair(self) -> None:
+        """Stops the repair after the object it is on. What is left is done at the next start."""
+        self._stop_repair.set()
+        thread, self._repair_thread = self._repair_thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=60)
+
+    def _repair_loop(self, definitions: list[EmbeddingDefinition]) -> None:
+        try:
+            try:
+                sync_graph(self._conn_helper, self._schema_manager, self._stop_repair)
+            except Exception as e:  # pylint: disable=broad-except
+                self._logger.error("Syncing the graph from SQLite failed: %s", e, exc_info=True)
+            for ed in definitions:
+                if self._stop_repair.is_set():
+                    return
+                try:
+                    self.refill_embeddings(ed)
+                except Exception as e:  # pylint: disable=broad-except
+                    self._logger.error("Refilling the vectors of '%s' failed: %s", ed.name, e, exc_info=True)
+        finally:
+            for adapter in (self._conn_helper.kuzu_adapter, self._conn_helper.sqlite_adapter):
+                try:
+                    adapter.close()  # this thread's own connection
+                except DatabaseError:
+                    pass  # the manager closed it with the others
+
+    def refill_embeddings(self, ed: EmbeddingDefinition) -> dict[str, int]:
+        """Embeds the objects of one EmbeddingDefinition that lack a current vector."""
+        sqlite, lance = self._conn_helper.sqlite_adapter, self._conn_helper.lancedb_adapter
+        since = lance.reembed_since(ed.name)
+        dates = sqlite.get_embeddable_objects(ed.object_type_name, ed.source_property_name)
+        have = lance.embedded_object_ids(ed.name)
+        stale = [i for i, d in dates.items() if i in have and since is not None and d >= since]
+        todo = stale + [i for i in dates if i not in have]
+        report = {"wanted": len(todo), "written": 0, "failed": 0}
+        if todo:
+            self._logger.warning("'%s': embedding %d objects without a current vector.", ed.name, len(todo))
+        failed_in_a_row = 0
+        for object_id in todo:
+            if self._stop_repair.is_set():
+                return report
+            started = time.monotonic()
+            try:
+                obj = sqlite.get_object_instance(ed.object_type_name, UUID(object_id))
+                text = obj.properties.get(ed.source_property_name) if obj else None
+                if not text or not text.strip():
+                    continue
+                vector = self._embed_source_text(ed, text, object_id)
+                now = sqlite.get_object_instance(ed.object_type_name, UUID(object_id))
+                # Deleted or written again meanwhile: that write takes care of its own vector.
+                if now is None or now.upsert_date != obj.upsert_date:
+                    continue
+                lance.upsert_embedding_instance(EmbeddingInstance(
+                    object_instance_id=obj.id, embedding_definition_name=ed.name,
+                    vector=vector, source_text_preview=text[:100],
+                ), ed)
+                report["written"] += 1
+                failed_in_a_row = 0
+            except Exception as e:  # pylint: disable=broad-except
+                report["failed"] += 1
+                failed_in_a_row += 1
+                self._logger.error("Could not embed '%s' for '%s': %s", object_id, ed.name, e)
+                if failed_in_a_row >= MAX_REFILL_FAILURES:
+                    self._logger.error("'%s': giving up on the missing vectors until the next start.", ed.name)
+                    return report
+            # As long a pause as the work took, so that searches and writes are not kept waiting.
+            self._stop_repair.wait(time.monotonic() - started)
+        if since is not None and not report["failed"]:
+            lance.reembedded(ed.name)
+        if todo:
+            self._logger.warning("'%s': %s", ed.name, report)
+        return report
 
     def begin_bulk_addition(self) -> None:
         """Starts a bulk addition operation."""
@@ -1081,6 +1181,7 @@ class _InstanceManager:
                     # encodes one text at a time, wasting GPU parallelism.
                     all_vectors: list = []
                     total = len(source_texts)
+                    embedding_lock = self._conn_helper.lancedb_adapter.embedding_lock
                     st_model = None
                     try:
                         from sentence_transformers import SentenceTransformer
@@ -1088,7 +1189,8 @@ class _InstanceManager:
                         if model_name and model_name.startswith("huggingface/"):
                             model_name = model_name[len("huggingface/"):]
                         st_device = "cuda" if self._conn_helper._use_gpu else "cpu"
-                        st_model = SentenceTransformer(model_name, device=st_device, trust_remote_code=True)
+                        with embedding_lock:
+                            st_model = SentenceTransformer(model_name, device=st_device, trust_remote_code=True)
                         self._logger.info("Using SentenceTransformer.encode() for efficient batching")
                     except Exception:
                         self._logger.info("SentenceTransformer not available, falling back to LanceDB encoding")
@@ -1097,12 +1199,13 @@ class _InstanceManager:
                         BATCH_SIZE = 64
                         for batch_start in range(0, total, BATCH_SIZE):
                             batch_end = min(batch_start + BATCH_SIZE, total)
-                            batch_vectors = st_model.encode(
-                                source_texts[batch_start:batch_end],
-                                batch_size=BATCH_SIZE,
-                                show_progress_bar=False,
-                                normalize_embeddings=False,
-                            )
+                            with embedding_lock:
+                                batch_vectors = st_model.encode(
+                                    source_texts[batch_start:batch_end],
+                                    batch_size=BATCH_SIZE,
+                                    show_progress_bar=False,
+                                    normalize_embeddings=False,
+                                )
                             all_vectors.extend(batch_vectors.tolist() if hasattr(batch_vectors, 'tolist') else batch_vectors)
                             if total > BATCH_SIZE and batch_end % (BATCH_SIZE * 10) == 0:
                                 self._logger.info(
@@ -1120,7 +1223,8 @@ class _InstanceManager:
                         BATCH_SIZE = 512
                         for batch_start in range(0, total, BATCH_SIZE):
                             batch_end = min(batch_start + BATCH_SIZE, total)
-                            batch_vectors = compute_fn(source_texts[batch_start:batch_end])
+                            with embedding_lock:
+                                batch_vectors = compute_fn(source_texts[batch_start:batch_end])
                             all_vectors.extend(batch_vectors)
                             if total > BATCH_SIZE:
                                 self._logger.info(
@@ -1321,7 +1425,8 @@ class _InstanceManager:
                     embedding_model = self._conn_helper.lancedb_adapter.get_embedding_model(
                         ed_def.embedding_model
                     )
-                    embeddings = embedding_model.compute_query_embeddings([query_text])
+                    with self._conn_helper.lancedb_adapter.embedding_lock:
+                        embeddings = embedding_model.compute_query_embeddings([query_text])
                     query_vector = embeddings[0]
                 except Exception as e:
                     msg = f"Failed to generate query vector: {e}"

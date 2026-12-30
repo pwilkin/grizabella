@@ -6,6 +6,7 @@ storage to ensure each thread has its own connection while sharing the
 database instance safely.
 """
 
+import functools
 import glob  # Added
 import logging  # Added
 import os  # Added
@@ -34,6 +35,7 @@ from grizabella.core.models import (
 from grizabella.core.models import (
     RelationTypeDefinition as RelationTypeDefinitionModel,
 )
+from grizabella.core.graph_sync import note_lost_log
 from grizabella.db_layers.kuzu.kuzu_adapter import KuzuAdapter
 from grizabella.core.query_models import GraphTraversalClause  # Added for new method
 from grizabella.db_layers.common.base_adapter import BaseDBAdapter
@@ -51,6 +53,15 @@ def _is_storage_version_mismatch(error: Exception) -> bool:
     """
     text = str(error).lower()
     return "different version" in text and "storage version" in text
+
+
+def _one_writer(method: Any) -> Any:
+    """ladybug refuses a second write transaction instead of queueing it."""
+    @functools.wraps(method)
+    def locked(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self.write_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
@@ -105,6 +116,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         self._db_path = str(db_path_obj)
         self._config = config or {}
         self._lock = threading.RLock()
+        self.write_lock = threading.RLock()
         
         # Thread-local storage for connections
         self._local = threading.local()
@@ -169,6 +181,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
             if self._db is None:
                 # Clean up stale lock files left behind by a previous unclean shutdown.
                 self._cleanup_stale_files()
+                checkpointed_at = os.path.getmtime(self._db_path) if os.path.exists(self._db_path) else 0.0
                 try:
                     logger.info(f"ThreadSafeKuzuAdapter: Creating shared Database instance for {self._db_path}")
                     self._db = lbug.Database(self._db_path, auto_checkpoint=self._auto_ckpt)
@@ -190,9 +203,10 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
                     # ("wal_record.cpp ... UNREACHABLE_CODE") on open instead of discarding
                     # it, which permanently bricks the graph tier on every later start.
                     # The main DB file is consistent up to its last checkpoint, so quarantine
-                    # the unreplayable WAL and retry once. We lose only the un-checkpointed
-                    # tail of the killed run, which was never committed anyway.
+                    # the unreplayable WAL and retry once. Everything written since that
+                    # checkpoint is gone from the graph; graph_sync writes it again from SQLite.
                     if self._recover_from_corrupt_wal(e):
+                        note_lost_log(self._db_path, checkpointed_at)
                         try:
                             self._db = lbug.Database(self._db_path, auto_checkpoint=self._auto_ckpt)
                             logger.warning(
@@ -297,6 +311,11 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         return moved
 
     @property
+    def db_file(self) -> str:
+        """Path of the database file."""
+        return self._db_path
+
+    @property
     def connection(self) -> lbug.Connection:
         """Get thread-local connection.
         
@@ -378,6 +397,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         else:
             logger.warning(f"ThreadSafeKuzuAdapter: commit() called but no connection available for {self._db_path}")
 
+    @_one_writer
     def checkpoint(self) -> None:
         """Force a WAL checkpoint so committed graph data is flushed into the main DB
         file. Without this the write-ahead log grows across a project's writes and is
@@ -498,6 +518,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         return kuzu_type
 
     # --- Node Table Management ---
+    @_one_writer
     def create_node_table(self, otd: ObjectTypeDefinitionModel) -> None:
         """Creates a Kuzu node table based on an ObjectTypeDefinition if it doesn't already exist."""
         if not self.connection:
@@ -542,6 +563,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
                 msg,
             ) from e
 
+    @_one_writer
     def drop_node_table(self, object_type_name: str) -> None:
         """Drops a Kuzu node table."""
         if not self.connection:
@@ -560,6 +582,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
             ) from e
 
     # --- Relationship Table Management ---
+    @_one_writer
     def create_rel_table(self, rtd: RelationTypeDefinitionModel) -> None:
         """Creates a Kuzu relationship table based on a RelationTypeDefinition if it doesn't already exist."""
         if not self.connection:
@@ -631,6 +654,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
                 msg,
             ) from e
 
+    @_one_writer
     def drop_rel_table(self, relation_type_name: str) -> None:
         """Drops a Kuzu relationship table."""
         if not self.connection:
@@ -747,6 +771,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         return None
 
     # --- Object Instance Management (Nodes) ---
+    @_one_writer
     def upsert_object_instance(self, instance: ObjectInstance) -> ObjectInstance:  # type: ignore[override]
         """Upserts a node using CREATE+MATCH/SET (avoids real_ladybug MERGE bugs)."""
         if not self.connection:
@@ -756,12 +781,12 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         table_name = instance.object_type_name
 
         # PINPOINT (diagnostic): log every object right before the ladybug write so the LAST
-        # line in the log before a segfault identifies the crashing object. logging flushes
+        # line in a debug log before a segfault identifies the crashing object. logging flushes
         # per-record, so this survives a hard native crash.
         try:
             _ps = {k: len(str(v)) for k, v in instance.properties.items()}
             _bg = max(_ps.items(), key=lambda kv: kv[1]) if _ps else ("", 0)
-            logger.warning(
+            logger.debug(
                 "PINPOINT upsert_obj id=%s type=%s name=%r file=%r big=%s(%d) total=%d",
                 instance.id, table_name, instance.properties.get("name"),
                 instance.properties.get("file_path"), _bg[0], _bg[1], sum(_ps.values()),
@@ -907,6 +932,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
             msg = f"KuzuDB error getting object instance {instance_id} from '{object_type_name}': {e}"
             raise InstanceError(msg) from e
 
+    @_one_writer
     def delete_object_instance(self, object_type_name: str, instance_id: UUID) -> bool:
         """Deletes a node by its ID from Kuzu. Uses DETACH DELETE."""
         if not self.connection:
@@ -962,6 +988,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
         """Find similar embeddings - placeholder implementation."""
         return []
 
+    @_one_writer
     def upsert_relation_instance(  # type: ignore # pylint: disable=arguments-differ
         self,
         instance: RelationInstance,
@@ -1020,7 +1047,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
             self._resolve_node_table(instance.target_object_instance_id, rtd.target_object_type_names)
             or rtd.target_object_type_names[0]
         )
-        logger.warning(
+        logger.debug(
             "PINPOINT upsert_rel id=%s type=%s %s->%s",
             instance.id, rel_table_name, src_node_table, tgt_node_table,
         )
@@ -1449,6 +1476,7 @@ class ThreadSafeKuzuAdapter(KuzuAdapter):  # pylint: disable=R0904
             msg = f"KuzuDB error finding relation instances: {e}"
             raise InstanceError(msg) from e
 
+    @_one_writer
     def delete_relation_instance(self, relation_type_name: str, relation_id: UUID) -> bool:
         """Deletes a relationship by its ID from Kuzu."""
         if not self.connection:

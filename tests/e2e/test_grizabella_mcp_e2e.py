@@ -1,6 +1,7 @@
 import pytest
 import tempfile
 import shutil
+import sys
 import uuid
 import logging
 import warnings
@@ -58,7 +59,7 @@ async def state():
 
     async with AsyncExitStack() as stack:
         server_args = ["-m", "grizabella.mcp.server", "--db-path", str(test_state.db_path)]
-        params = StdioServerParameters(command="poetry", args=["run", "python"] + server_args)
+        params = StdioServerParameters(command=sys.executable, args=server_args)
         reader, writer = await stack.enter_async_context(stdio_client(params))  # type: ignore
         test_state.session = await stack.enter_async_context(ClientSession(reader, writer))
         await test_state.session.initialize()

@@ -1,6 +1,7 @@
 import pytest
 import tempfile
 import shutil
+import sys
 from pathlib import Path
 from contextlib import AsyncExitStack
 from typing import AsyncGenerator
@@ -26,7 +27,7 @@ async def mcp_session() -> AsyncGenerator[ClientSession, None]:
     try:
         async with AsyncExitStack() as stack:
             server_args = ["-m", "grizabella.mcp.server", "--db-path", str(db_path)]
-            params = StdioServerParameters(command="poetry", args=["run", "python"] + server_args)
+            params = StdioServerParameters(command=sys.executable, args=server_args)
             
             reader, writer = await stack.enter_async_context(stdio_client(params))
             session = await stack.enter_async_context(ClientSession(reader, writer))

@@ -349,7 +349,7 @@ def test_semantic_search_with_code_snippets(temp_grizabella_db: Grizabella):
         name="code_content_embedding",
         object_type_name="CodeDocument",
         source_property_name="code_content",
-        embedding_model="jinaai/jina-embeddings-v2-base-code", # Using JinaAI model again
+        embedding_model="mixedbread-ai/mxbai-embed-large-v1",  # the Jina code model does not load on transformers 5
     )
     gz_client.create_embedding_definition(code_embedding_def)
 

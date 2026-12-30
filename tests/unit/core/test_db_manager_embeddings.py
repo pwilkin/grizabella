@@ -54,6 +54,7 @@ def db_manager_with_mocks(tmp_path):
         
         # Instantiate mocks that will be returned by the constructors
         mock_sqlite_adapter = MockSQLiteAdapter.return_value
+        MockLanceDBAdapter.return_value.maintenance_interval_s = 0  # no background repair
 
         # Mock schema loading to be empty initially, tests will add them
         mock_sqlite_adapter.list_object_type_definitions.return_value = []

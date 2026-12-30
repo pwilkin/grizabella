@@ -25,7 +25,7 @@ class TestConnectionPoolManager(unittest.TestCase):
     
     def setUp(self):
         """Set up test fixtures."""
-        self.pool_manager = ConnectionPoolManager(max_connections_per_type=5, max_idle_time=0.1)
+        self.pool_manager = ConnectionPoolManager(max_connections_per_type=5, max_idle_time=0.1, connection_timeout=1)
         self.test_db_path = Path(tempfile.mkdtemp()) / "test.db"
     
     def tearDown(self):
@@ -206,7 +206,7 @@ class TestThreadSafeKuzuAdapter(unittest.TestCase):
             async def get_conn():
                 adapter = ThreadSafeKuzuAdapter(str(self.test_db_path))
                 conn = adapter.connection
-                result_dict[key] = id(conn)
+                result_dict[key] = conn  # kept, or a freed connection's id is used again
                 return id(conn)
             
             # Run the async function in a new event loop
@@ -232,7 +232,7 @@ class TestThreadSafeKuzuAdapter(unittest.TestCase):
             thread.join()
         
         # Verify that each thread got a different connection object (by ID)
-        connection_ids = list(results.values())
+        connection_ids = list(map(id, results.values()))
         self.assertEqual(len(connection_ids), len(set(connection_ids)), "Each thread should have its own connection")
 
 

@@ -6,7 +6,8 @@ import os
 import re
 import threading  # For logging and synchronization
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
 
@@ -26,6 +27,7 @@ from grizabella.core.models import (
     RelationTypeDefinition,  # For TYPE_CHECKING
 )
 from grizabella.db_layers.common.base_adapter import BaseDBAdapter
+from grizabella.db_layers.lancedb.recovery import clear_pending, pending_since, recover_table
 
 # Conditional imports for LanceDB
 _LANCEDB_MODULE = None
@@ -123,7 +125,9 @@ class LanceDBAdapter(BaseDBAdapter): # pylint: disable=R0904
         each can also come from ``GRIZABELLA_LANCEDB_<NAME>`` in the environment.
         """
         self.db = None # Initialize db attribute
-        self._model_lock = threading.Lock()  # Lock for model loading
+        # Held while a model loads or embeds: the tokenizers fail when two threads use one at
+        # once, and transformers changes torch's default dtype for the process while it loads.
+        self.embedding_lock = threading.RLock()
         self._model_cache: dict[str, Any] = {}
         self._use_gpu = use_gpu
         # Writes, maintenance and searches on tables. Searches take it too: a
@@ -141,6 +145,7 @@ class LanceDBAdapter(BaseDBAdapter): # pylint: disable=R0904
         self.cleanup_older_than_s = float(self._setting(settings, "cleanup_older_than_s", DEFAULT_CLEANUP_OLDER_THAN_S))
         self.index_min_rows = int(self._setting(settings, "index_min_rows", DEFAULT_INDEX_MIN_ROWS))
         super().__init__(db_path=db_uri, config=config)
+        self._recover_torn_tables()
         self._start_maintenance_thread()
 
     @staticmethod
@@ -168,6 +173,69 @@ class LanceDBAdapter(BaseDBAdapter): # pylint: disable=R0904
             self.db = None
             error_msg = f"Failed to connect to LanceDB at {self.db_path}: {e!r}"
             raise ConnectionError(error_msg) from e
+
+    # --- Recovery after a crash ---
+
+    def _recover_torn_tables(self) -> None:
+        """Brings back tables whose newest files a crash cut short. One that stays broken is
+        logged and left to fail where it is used, so the rest of the database still opens.
+        """
+        if self.db is None or not os.path.isdir(self.db_path):
+            return
+        for name in self.list_embedding_tables():
+            try:
+                recover_table(Path(self.db_path), name, lambda name=name: self.embedded_object_ids(name))
+                if name in self.list_embedding_tables():
+                    self._drop_broken_index(name)
+            except Exception as e: # pylint: disable=W0718
+                logger.error(f"LanceDB: Table '{name}' cannot be read, and no torn file explains it: {e}")
+
+    def _drop_broken_index(self, table_name: str) -> None:
+        """Drops a vector index that cannot be searched; the rows are whole without it, and the
+        next compaction builds it again.
+        """
+        indices = Path(self.db_path, f"{table_name}.lance", "_indices")
+        if not indices.is_dir() or not any(indices.iterdir()):
+            return
+        tbl = self.db.open_table(table_name)
+        rows = tbl.count_rows()
+        try:
+            probe = [0.0] * tbl.schema.field("vector").type.list_size
+            tbl.search(probe).nprobes(max(1, rows)).select(["object_instance_id"]).limit(1).to_list()
+            return
+        except Exception as e: # pylint: disable=W0718
+            logger.warning(f"LanceDB: The vector index of '{table_name}' does not read, dropping it: {e}")
+        # list_indices() leaves out an index it cannot read, so ours is looked for by the name it was given.
+        names = {index.name for index in self._vector_indices(tbl)}
+        names.update(f"{VECTOR_INDEX_PREFIX}{n}" for n in range(1, 2 * self._wanted_partitions(rows) + 1))
+        for name in names:
+            try:
+                tbl.drop_index(name)
+            except Exception as e: # pylint: disable=W0718
+                logger.debug(f"LanceDB: No index '{name}' on '{table_name}': {e}")
+        self._index_partitions.pop(table_name, None)
+        self._pending_writes[table_name] = 1  # due for the next maintenance pass
+
+    def embedded_object_ids(self, embedding_definition_name: str) -> set[str]:
+        """The ids of the objects that have a vector."""
+        if self.db is None:
+            msg = "LanceDB not connected. Cannot list embedded objects."
+            raise DatabaseError(msg)
+        with self._table_lock:
+            tbl = self.db.open_table(self._sanitize_table_name(embedding_definition_name))
+            rows = tbl.count_rows()
+            if rows == 0:
+                return set()
+            found = tbl.search().select(["object_instance_id"]).limit(rows).to_arrow()
+        return set(found.column("object_instance_id").to_pylist())
+
+    def reembed_since(self, embedding_definition_name: str) -> Optional[datetime]:
+        """From when on objects must be embedded again because a crash lost their vectors."""
+        return pending_since(Path(self.db_path), self._sanitize_table_name(embedding_definition_name))
+
+    def reembedded(self, embedding_definition_name: str) -> None:
+        """Those objects have their vectors back."""
+        clear_pending(Path(self.db_path), self._sanitize_table_name(embedding_definition_name))
 
     def close(self) -> None:
         """Close the LanceDB database connection (if applicable)."""
@@ -369,10 +437,13 @@ class LanceDBAdapter(BaseDBAdapter): # pylint: disable=R0904
         device = "cuda" if self._use_gpu else "cpu"
         cache_key = f"{model_identifier}:{device}"
 
-        with self._model_lock:
-            if cache_key in self._model_cache:
-                return self._model_cache[cache_key]
+        with self.embedding_lock:
+            if cache_key not in self._model_cache:
+                self._model_cache[cache_key] = self._load_embedding_model(model_identifier, device)
+            return self._model_cache[cache_key]
 
+    @staticmethod
+    def _load_embedding_model(model_identifier: str, device: str) -> Any:
         try:
             provider_name = "huggingface"
             actual_model_name = model_identifier
@@ -389,8 +460,6 @@ class LanceDBAdapter(BaseDBAdapter): # pylint: disable=R0904
             except TypeError:
                 model = provider.create(name=actual_model_name, trust_remote_code=True)
 
-            with self._model_lock:
-                self._model_cache[cache_key] = model
             logger.info("Loaded and cached embedding model '%s' on %s", model_identifier, device)
             return model
         except Exception as e: # pylint: disable=W0718

@@ -401,7 +401,8 @@ async def mcp_create_embedding_definition(embedding_def: EmbeddingDefinition) ->
 
                 # Generate a test embedding to determine dimensions
                 test_text = "test"
-                test_embeddings = embedding_model_func.compute_query_embeddings([test_text])
+                with gb._db_manager._connection_helper.lancedb_adapter.embedding_lock:
+                    test_embeddings = embedding_model_func.compute_query_embeddings([test_text])
                 if test_embeddings and len(test_embeddings) > 0:
                     detected_dimensions = len(test_embeddings[0])
                     embedding_def.dimensions = detected_dimensions
@@ -970,7 +971,8 @@ async def mcp_get_embedding_vector_for_text(args: GetEmbeddingVectorForTextArgs)
         )
 
         # Generate embedding using compute_query_embeddings (same as Python client)
-        raw_query_embeddings = embedding_model_func.compute_query_embeddings([args.text_to_embed])
+        with gb._db_manager._connection_helper.lancedb_adapter.embedding_lock:
+            raw_query_embeddings = embedding_model_func.compute_query_embeddings([args.text_to_embed])
         if not raw_query_embeddings:
             logger.error(f"Model '{embedding_def.embedding_model}' returned empty list for text.")
             raise GrizabellaException(f"Model {embedding_def.embedding_model} returned empty list for text.")

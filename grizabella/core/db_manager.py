@@ -86,6 +86,7 @@ class GrizabellaDBManager: # pylint: disable=R0904, R0902
             self._query_planner = QueryPlanner(self)
             self._query_executor = QueryExecutor(self)
             self._manager_fully_initialized = True
+            self._instance_manager.start_background_repair()
             logger.info(
                 "GrizabellaDBManager for '%s' connected and initialized successfully.", self.db_name,
             )
@@ -113,6 +114,7 @@ class GrizabellaDBManager: # pylint: disable=R0904, R0902
     def close(self) -> None:
         """Closes all database connections and clears caches."""
         logger.info(f"GrizabellaDBManager: close() called for instance: {self.db_name}. Manager fully initialized: {self._manager_fully_initialized}")
+        self._instance_manager.stop_background_repair()
         try:
             # Attempt to close Kuzu first and more aggressively
             if hasattr(self._connection_helper, "_kuzu_adapter_instance") and self._connection_helper._kuzu_adapter_instance:

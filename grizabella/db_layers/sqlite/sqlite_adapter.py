@@ -4,7 +4,7 @@ import json
 import logging  # Added
 import sqlite3
 import threading  # For logging thread ID
-from datetime import datetime  # timezone is not used directly here
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional  # Union is not used
 from uuid import UUID  # uuid4 is not used directly here
@@ -1236,6 +1236,33 @@ class SQLiteAdapter(BaseDBAdapter):  # pylint: disable=R0904
             raise DatabaseError(
                 msg,
             ) from e
+
+    def get_embeddable_objects(self, object_type_name: str, property_name: str) -> dict[str, datetime]:
+        """Ids and upsert dates (UTC) of the objects with text in ``property_name``."""
+        otd = self.load_object_type_definition(object_type_name)
+        if not otd or property_name not in {p.name for p in otd.properties}:
+            return {}
+        table_name = self._get_safe_table_name(object_type_name)
+        return self._dates(f'SELECT id, upsert_date FROM "{table_name}" WHERE TRIM(COALESCE("{property_name}", \'\')) <> \'\'')
+
+    def _dates(self, sql: str, params: tuple[str, ...] = ()) -> dict[str, datetime]:
+        try:
+            rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.Error as e:
+            msg = f"SQLite error listing upsert dates: {e}"
+            raise DatabaseError(msg) from e
+        dates = {str(row["id"]): datetime.fromisoformat(row["upsert_date"]) for row in rows}
+        return {i: d if d.tzinfo else d.replace(tzinfo=timezone.utc) for i, d in dates.items()}
+
+    def get_object_dates(self, object_type_name: str) -> dict[str, datetime]:
+        """Ids and upsert dates (UTC) of every object of a type."""
+        return self._dates(f'SELECT id, upsert_date FROM "{self._get_safe_table_name(object_type_name)}"')
+
+    def get_relation_dates(self, relation_type_name: str) -> dict[str, datetime]:
+        """Ids and upsert dates (UTC) of every relation of a type."""
+        return self._dates(
+            "SELECT id, upsert_date FROM _grizabella_relation_instances WHERE relation_type_name = ?", (relation_type_name,),
+        )
 
     def get_all_object_ids_for_type(self, object_type_name: str) -> list[UUID]:
         """Retrieve all object instance IDs for a given object type."""

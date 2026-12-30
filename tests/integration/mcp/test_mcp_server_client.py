@@ -4,6 +4,7 @@ Integration test for MCP server using the official MCP client library
 import asyncio
 import unittest
 import subprocess
+import sys
 import time
 from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
@@ -16,7 +17,7 @@ class TestMCPClientRequests(unittest.TestCase):
     def setUpClass(cls):
         # Start the MCP server in a separate process
         cls.server_process = subprocess.Popen(
-            ["python", "-m", "grizabella.mcp.server", "--db-path", TEST_DB_PATH],
+            [sys.executable, "-m", "grizabella.mcp.server", "--db-path", TEST_DB_PATH],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True
@@ -44,7 +45,7 @@ class TestMCPClientRequests(unittest.TestCase):
     async def run_client_test(self):
         # Create server parameters for stdio connection
         server_params = StdioServerParameters(
-            command="python",
+            command=sys.executable,
             args=["-m", "grizabella.mcp.server", "--db-path", TEST_DB_PATH],
         )
 

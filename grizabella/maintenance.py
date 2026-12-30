@@ -31,7 +31,7 @@ from grizabella.core.db_paths import KUZU_DIR_NAME, LANCEDB_DIR_NAME, SQLITE_DB_
 
 logger = logging.getLogger(__name__)
 
-GRAPH_FILE_SUFFIXES = (".db", ".db.wal", ".db.wal.checkpoint", ".db.shadow")
+GRAPH_FILE_SUFFIXES = (".db", ".db.wal", ".db.wal.checkpoint", ".db.shadow", ".db.resync.json")
 PAGE_SIZE = 500
 
 
@@ -124,6 +124,16 @@ def _graph_count(kuzu: Any, query: str) -> Optional[int]:
     return None
 
 
+def _open_as_is(db_path: Path) -> Any:
+    """A connected client without the background repair an engine starts."""
+    from grizabella.api.client import Grizabella
+
+    gb = Grizabella(db_name_or_path=db_path, create_if_not_exists=False)
+    gb.connect()
+    gb._db_manager._instance_manager.stop_background_repair()  # pylint: disable=protected-access
+    return gb
+
+
 def graph_stats(gb: Any) -> dict[str, Any]:
     """Node and edge counts per type in the graph tier, next to SQLite's."""
     mgr = gb._db_manager  # pylint: disable=protected-access
@@ -153,8 +163,6 @@ def rebuild_graph(db_path: Path, progress: Any = _stderr) -> dict[str, Any]:
 
     The current graph files go into ``graph-backup-<time>/`` under the database.
     """
-    from grizabella.api.client import Grizabella
-
     sqlite_file = db_path / SQLITE_DIR_NAME / SQLITE_DB_FILENAME
     if not sqlite_file.is_file():
         msg = f"No SQLite tier at {sqlite_file}: nothing to rebuild from."
@@ -172,8 +180,7 @@ def rebuild_graph(db_path: Path, progress: Any = _stderr) -> dict[str, Any]:
 
     started = time.monotonic()
     report: dict[str, Any] = {"moved": moved, "nodes": {}, "edges": {}, "failed_nodes": 0, "failed_edges": 0}
-    gb = Grizabella(db_name_or_path=db_path, create_if_not_exists=False)
-    gb.connect()
+    gb = _open_as_is(db_path)
     try:
         mgr = gb._db_manager  # pylint: disable=protected-access
         helper = mgr._connection_helper  # pylint: disable=protected-access
@@ -251,13 +258,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     if args.command == "stats":
-        from grizabella.api.client import Grizabella
-
         out: dict[str, Any] = {"vector_tables": vector_table_stats(db_path)}
         if _graph_files(db_path):
             try:
-                gb = Grizabella(db_name_or_path=db_path, create_if_not_exists=False)
-                gb.connect()
+                gb = _open_as_is(db_path)
                 try:
                     out["graph"] = graph_stats(gb)
                 finally:
